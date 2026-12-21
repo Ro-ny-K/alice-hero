@@ -1,0 +1,549 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Alice Labs Brand — Interactive image</title>
+<style>html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent}#frame{position:fixed;inset:0;overflow:hidden;touch-action:none}canvas,#render-host{position:absolute;inset:0;width:100%;height:100%;display:block}#render-host{pointer-events:none;overflow:hidden}[hidden]{display:none!important}</style>
+</head><body><div id="frame" role="img" aria-label="Alice Labs"><canvas id="artwork" aria-hidden="true"></canvas><div id="render-host" aria-hidden="true" hidden></div></div><noscript>JavaScript is required to view this interactive image.</noscript>
+<script>(function interactiveRuntime(p) {
+    'use strict';
+    const frame = document.querySelector('#frame');
+    const canvas = document.querySelector('#artwork');
+    const renderHost = document.querySelector('#render-host');
+    const output = canvas.getContext('2d');
+    const artwork = document.createElement('canvas');
+    const target = artwork.getContext('2d');
+    const W = p.artboard.width, H = p.artboard.height;
+    const motion = { x: .5, y: .5, amount: 0, vx: 0, vy: 0, va: 0,
+      targetX: .5, targetY: .5, targetAmount: 0, frame: 0, time: 0 };
+    let touchWasLastInput = false;
+    let image = null, foregroundImage = null, cachedSource = null, gpuRenderer = null, resizeFrame = 0, renderDensity = 0, outputDensity = 1;
+    const clamp = (value, minimum, maximum) => Math.min(maximum, Math.max(minimum, value));
+    function compositionRect(width, height) {
+      const scale = Math.max(width / p.canvas.width, height / p.canvas.height);
+      const w = p.canvas.width * scale, h = p.canvas.height * scale;
+      return { x: (width - w) / 2, y: (height - h) / 2, width: w, height: h, scale };
+    }
+    function imageRect(width, height) {
+      const design = compositionRect(width, height);
+      const scale = design.scale * p.canvas.imageScale;
+      const w = W * scale, h = H * scale;
+      return { x: design.x + p.canvas.centerX * design.width - w / 2,
+        y: design.y + p.canvas.centerY * design.height - h / 2, width: w, height: h };
+    }
+    function pixelRatio() { return (devicePixelRatio || 1) * (window.visualViewport?.scale || 1); }
+    function foregroundRect(width, height) {
+      const layer = p.foreground;
+      const design = compositionRect(width, height);
+      const source = layer.source;
+      const fit = Math.min(design.width / source.width, design.height / source.height) * layer.scale;
+      // Keep the full wordmark in view when the landscape background is cropped.
+      const w = Math.min(source.width * fit, width * (layer.maxViewportWidth ?? Infinity));
+      const h = w * source.height / source.width;
+      return {
+        x: design.x + layer.centerX * design.width - w / 2,
+        y: design.y + layer.centerY * design.height - h / 2,
+        width: w, height: h
+      };
+    }
+    function positionForeground(width, height) {
+      if (!foregroundImage || !p.foreground.visible || !gpuRenderer) return;
+      const rect = foregroundRect(width, height);
+      foregroundImage.style.cssText = `position:absolute;pointer-events:none;left:${rect.x}px;top:${rect.y}px;width:${rect.width}px;height:${rect.height}px`;
+    }
+
+    function panelRects() {
+      const settings = p.panels;
+      if (!settings.count) return [];
+      const margin = Math.min(8, W * .025, H * .025);
+      const room = Math.max(1, W - 2 * margin);
+      const requested = settings.count * settings.width + (settings.count - 1) * settings.gap;
+      const scale = Math.min(1, room / requested);
+      const width = settings.width * scale, height = Math.min(settings.height, H - 2 * margin), gap = settings.gap * scale;
+      const groupWidth = settings.count * width + (settings.count - 1) * gap;
+      const left = clamp(settings.centerX * W - groupWidth / 2, margin, W - margin - groupWidth);
+      const top = clamp(settings.centerY * H - height / 2, margin, H - margin - height);
+      return Array.from({ length: settings.count }, (_, i) => ({ x: left + i * (width + gap), y: top, width, height }));
+    }
+    function hoverAxis(points, axis, center) {
+      const count = points.length - 1, fixed = [0];
+      const anchors = p.panels.count ? panelRects().flatMap(rect => axis === 'x'
+        ? [rect.x / W, (rect.x + rect.width) / W] : [rect.y / H, (rect.y + rect.height) / H]) : [];
+      for (let i = 1; i < count; i++) if (anchors.some(value => Math.abs(value - points[i]) < 1e-8)) fixed.push(i);
+      fixed.push(count);
+      const result = [...points], radius = p.interaction.radius;
+      const pull = .58 * p.interaction.strength * motion.amount;
+      for (let segment = 0; segment < fixed.length - 1; segment++) {
+        const start = fixed[segment], end = fixed[segment + 1];
+        if (end - start < 2) continue;
+        const span = points[end] - points[start];
+        const minGap = Math.min(.001, span / (end - start) * .2);
+        for (let i = start + 1; i < end; i++) {
+          const position = points[i], distance = (position - center) / radius;
+          const taper = Math.sin(Math.PI * (position - points[start]) / span);
+          result[i] = position + pull * (center - position) * Math.exp(-.5 * distance * distance) * taper;
+        }
+        for (let i = start + 1; i < end; i++) result[i] = Math.max(result[i], result[i - 1] + minGap);
+        for (let i = end - 1; i > start; i--) result[i] = Math.min(result[i], result[i + 1] - minGap);
+      }
+      return result;
+    }
+    // Rasterize the SVG once at the screen's physical resolution, then move
+    // texture coordinates on the GPU. No SVG repaint or low-res drag preview.
+    function createGPURenderer() {
+      const surface = document.createElement('canvas');
+      surface.id = 'gpu-artwork';
+      surface.style.cssText = 'width:100%;height:100%;pointer-events:none';
+      const gl = surface.getContext('webgl', { alpha: true, antialias: false,
+        premultipliedAlpha: true, depth: false, stencil: false, powerPreference: 'high-performance' });
+      if (!gl) return null;
+      const program = (vertex, fragment, attributes) => {
+        const compile = (kind, text) => {
+          const shader = gl.createShader(kind);
+          gl.shaderSource(shader, text); gl.compileShader(shader);
+          if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+          return shader;
+        };
+        const result = gl.createProgram();
+        const shaders = [compile(gl.VERTEX_SHADER, vertex), compile(gl.FRAGMENT_SHADER, fragment)];
+        shaders.forEach(shader => gl.attachShader(result, shader));
+        attributes.forEach((name, index) => gl.bindAttribLocation(result, index, name));
+        gl.linkProgram(result);
+        shaders.forEach(shader => gl.deleteShader(shader));
+        if (!gl.getProgramParameter(result, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(result));
+        return result;
+      };
+      let imageProgram, colorProgram;
+      try {
+        imageProgram = program(`
+          attribute vec2 aPosition; attribute vec2 aUV;
+          uniform vec2 uResolution; varying vec2 vUV;
+          void main() { vec2 p = aPosition / uResolution * 2.0 - 1.0;
+            gl_Position = vec4(p.x, -p.y, 0.0, 1.0); vUV = aUV; }`, `
+          precision highp float;
+          uniform sampler2D uSource; uniform float uRepeat; uniform vec4 uOutside;
+          varying vec2 vUV;
+          void main() {
+            vec2 uv = uRepeat > 0.5 ? fract(vUV) : clamp(vUV, 0.0, 1.0);
+            vec4 color = texture2D(uSource, uv);
+            float inside = step(0.0, vUV.x) * step(vUV.x, 1.0) * step(0.0, vUV.y) * step(vUV.y, 1.0);
+            gl_FragColor = uRepeat > 0.5 ? color : mix(uOutside, color, inside);
+          }`, ['aPosition', 'aUV']);
+        colorProgram = program(`
+          attribute vec2 aPosition; attribute vec2 aLocal; attribute vec2 aHalfSize; attribute vec4 aColor;
+          uniform vec2 uResolution;
+          varying vec2 vLocal; varying vec2 vHalfSize; varying vec4 vColor;
+          void main() { vec2 p = aPosition / uResolution * 2.0 - 1.0;
+            gl_Position = vec4(p.x, -p.y, 0.0, 1.0);
+            vLocal = aLocal; vHalfSize = aHalfSize; vColor = aColor; }`, `
+          precision highp float;
+          varying vec2 vLocal; varying vec2 vHalfSize; varying vec4 vColor;
+          void main() {
+            vec2 coverage = max(vec2(0.0), min(vec2(1.0), min(vHalfSize * 2.0, vHalfSize + 0.5 - abs(vLocal))));
+            float alpha = vColor.a * coverage.x * coverage.y;
+            gl_FragColor = vec4(vColor.rgb * alpha, alpha);
+          }`, ['aPosition', 'aLocal', 'aHalfSize', 'aColor']);
+      } catch (_) { return null; }
+      const color = (hex, alpha = 1) => [1, 3, 5].map(index => parseInt(hex.slice(index, index + 2), 16) / 255).concat(alpha);
+      const grid = p.grid, repeat = p.distortion.edges === 'repeat';
+      const background = p.canvas.transparent ? [0, 0, 0, 0] : color(p.canvas.background);
+      const outside = p.artboard.transparent ? [0, 0, 0, 0] : color(p.artboard.background);
+      const lineColor = color(grid.color, grid.opacity), cardColor = color(p.panels.fill);
+      const cards = p.panels.visible ? panelRects() : [];
+      const offsets = Array.from({ length: grid.rows * grid.cols }, (_, index) => {
+        const row = Math.floor(index / grid.cols), col = index % grid.cols;
+        const edits = [p.adjustments.rows[row], p.adjustments.columns[col], p.adjustments.cells[`${row}:${col}`]];
+        return { dx: edits.reduce((sum, edit) => sum + (edit?.dx || 0), 0) * W,
+          dy: edits.reduce((sum, edit) => sum + (edit?.dy || 0), 0) * H };
+      });
+      const vertices = new Float32Array(grid.rows * grid.cols * 24);
+      const colors = new Float32Array((grid.rows * grid.cols * 2 + grid.rows + grid.cols + 24) * 60);
+      const imageBuffer = gl.createBuffer(), colorBuffer = gl.createBuffer(), texture = gl.createTexture();
+      gl.bindBuffer(gl.ARRAY_BUFFER, imageBuffer); gl.bufferData(gl.ARRAY_BUFFER, vertices.byteLength, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, colorBuffer); gl.bufferData(gl.ARRAY_BUFFER, colors.byteLength, gl.DYNAMIC_DRAW);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      const imageResolution = gl.getUniformLocation(imageProgram, 'uResolution');
+      const colorResolution = gl.getUniformLocation(colorProgram, 'uResolution');
+      gl.useProgram(imageProgram);
+      gl.uniform1i(gl.getUniformLocation(imageProgram, 'uSource'), 0);
+      gl.uniform1f(gl.getUniformLocation(imageProgram, 'uRepeat'), repeat ? 1 : 0);
+      gl.uniform4fv(gl.getUniformLocation(imageProgram, 'uOutside'), outside);
+      const maximumTexture = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+      const maximumSurface = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE);
+      let region = null, vertexCount = 0, colorCount = 0, sourceWidth = 0, sourceHeight = 0;
+      let gridKey = null, halfLineX = 0, halfLineY = 0;
+      const corners = [0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1];
+      function imageQuad(left, top, right, bottom, ox, oy) {
+        for (let i = 0; i < corners.length; i += 2) {
+          const x = corners[i] ? right : left, y = corners[i + 1] ? bottom : top;
+          vertices[vertexCount++] = region.x + x * region.width / W;
+          vertices[vertexCount++] = region.y + y * region.height / H;
+          vertices[vertexCount++] = (x - ox) / W;
+          vertices[vertexCount++] = (y - oy) / H;
+        }
+      }
+      function colorQuad(left, top, right, bottom, rgba) {
+        if (right <= left || bottom <= top) return;
+        const cx = region.x + (left + right) / 2 * region.width / W;
+        const cy = region.y + (top + bottom) / 2 * region.height / H;
+        const hw = (right - left) / 2 * region.width / W, hh = (bottom - top) / 2 * region.height / H;
+        for (let i = 0; i < corners.length; i += 2) {
+          const lx = (corners[i] ? 1 : -1) * (hw + .5), ly = (corners[i + 1] ? 1 : -1) * (hh + .5);
+          colors[colorCount++] = cx + lx; colors[colorCount++] = cy + ly;
+          colors[colorCount++] = lx; colors[colorCount++] = ly;
+          colors[colorCount++] = hw; colors[colorCount++] = hh;
+          for (let j = 0; j < 4; j++) colors[colorCount++] = rgba[j];
+        }
+      }
+      function render(x, y) {
+        const key = `${x.join(',')}|${y.join(',')}`;
+        if (!region || key === gridKey) return;
+        gridKey = key;
+        vertexCount = colorCount = 0;
+        const sw = W / grid.cols, sh = H / grid.rows;
+        for (let row = 0; row < grid.rows; row++) for (let col = 0; col < grid.cols; col++) {
+          const left = x[col] * W, right = x[col + 1] * W, top = y[row] * H, bottom = y[row + 1] * H;
+          const edit = offsets[row * grid.cols + col];
+          let ox = Math.round((left + right) / 2 - (col + .5) * sw + edit.dx);
+          let oy = Math.round((top + bottom) / 2 - (row + .5) * sh + edit.dy);
+          imageQuad(left, top, right, bottom, ox, oy);
+          if (repeat && grid.visible && grid.width > 0) {
+            ox = left - ((left - ox) % W + W) % W;
+            oy = top - ((top - oy) % H + H) % H;
+            if (ox + W > left + .001 && ox + W < right - .001)
+              colorQuad(Math.max(left, ox + W - halfLineX), top, Math.min(right, ox + W + halfLineX), bottom, lineColor);
+            if (oy + H > top + .001 && oy + H < bottom - .001)
+              colorQuad(left, Math.max(top, oy + H - halfLineY), right, Math.min(bottom, oy + H + halfLineY), lineColor);
+          }
+        }
+        if (grid.visible && grid.width > 0) {
+          for (let i = 1; i < grid.cols; i++) colorQuad(x[i] * W - halfLineX, 0, x[i] * W + halfLineX, H, lineColor);
+          for (let i = 1; i < grid.rows; i++) colorQuad(0, y[i] * H - halfLineY, W, y[i] * H + halfLineY, lineColor);
+        }
+        for (const rect of cards) {
+          const l = rect.x, t = rect.y, r = l + rect.width, b = t + rect.height;
+          colorQuad(l, t, r, b, cardColor);
+          if (grid.visible && grid.width > 0) {
+            colorQuad(l - halfLineX, t - halfLineY, r + halfLineX, t + halfLineY, lineColor);
+            colorQuad(l - halfLineX, b - halfLineY, r + halfLineX, b + halfLineY, lineColor);
+            colorQuad(l - halfLineX, t + halfLineY, l + halfLineX, b - halfLineY, lineColor);
+            colorQuad(r - halfLineX, t + halfLineY, r + halfLineX, b - halfLineY, lineColor);
+          }
+        }
+        gl.disable(gl.SCISSOR_TEST);
+        gl.clearColor(...background); gl.clear(gl.COLOR_BUFFER_BIT);
+        const left = Math.max(0, Math.floor(region.x)), top = Math.max(0, Math.floor(region.y));
+        const right = Math.min(surface.width, Math.ceil(region.x + region.width));
+        const bottom = Math.min(surface.height, Math.ceil(region.y + region.height));
+        gl.enable(gl.SCISSOR_TEST); gl.scissor(left, surface.height - bottom, Math.max(0, right - left), Math.max(0, bottom - top));
+        gl.useProgram(imageProgram); gl.uniform2f(imageResolution, surface.width, surface.height);
+        gl.bindBuffer(gl.ARRAY_BUFFER, imageBuffer); gl.bufferSubData(gl.ARRAY_BUFFER, 0, vertices.subarray(0, vertexCount));
+        gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1);
+        gl.disableVertexAttribArray(2); gl.disableVertexAttribArray(3);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+        gl.drawArrays(gl.TRIANGLES, 0, vertexCount / 4);
+        if (colorCount) {
+          gl.useProgram(colorProgram); gl.uniform2f(colorResolution, surface.width, surface.height);
+          gl.bindBuffer(gl.ARRAY_BUFFER, colorBuffer); gl.bufferSubData(gl.ARRAY_BUFFER, 0, colors.subarray(0, colorCount));
+          gl.enableVertexAttribArray(2); gl.enableVertexAttribArray(3);
+          gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 40, 0); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 40, 8);
+          gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 40, 16); gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 40, 24);
+          gl.drawArrays(gl.TRIANGLES, 0, colorCount / 10);
+        }
+        surface.dataset.ready = 'true';
+      }
+      function resizeSurface(width, height) {
+        const ratio = Math.min(pixelRatio(), maximumSurface / Math.max(width, height));
+        const nativeWidth = Math.max(1, Math.round(width * ratio)), nativeHeight = Math.max(1, Math.round(height * ratio));
+        if (surface.width !== nativeWidth) surface.width = nativeWidth;
+        if (surface.height !== nativeHeight) surface.height = nativeHeight;
+        gl.viewport(0, 0, surface.width, surface.height);
+        region = imageRect(surface.width, surface.height);
+        // The saved line width is in CSS pixels, independent of artwork zoom.
+        // Convert that screen width back into artboard units for each axis.
+        halfLineX = grid.width * surface.width / width * W / region.width / 2;
+        halfLineY = grid.width * surface.height / height * H / region.height / 2;
+        const quality = Math.min(1, maximumTexture / Math.max(region.width, region.height));
+        const w = Math.max(1, Math.ceil(region.width * quality)), h = Math.max(1, Math.ceil(region.height * quality));
+        if (sourceWidth !== w || sourceHeight !== h) {
+          gl.bindTexture(gl.TEXTURE_2D, texture);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceLayer(w, h));
+          sourceWidth = w; sourceHeight = h;
+        }
+        gridKey = null;
+      }
+      surface.addEventListener('webglcontextlost', event => {
+        event.preventDefault(); gpuRenderer = null;
+        frame.dataset.renderer = 'canvas';
+        renderHost.hidden = true; canvas.style.visibility = ''; resize();
+      });
+      return { surface, resize: resizeSurface, draw: render };
+    }
+    function sourceLayer(width, height) {
+      if (cachedSource?.width === width && cachedSource.height === height) return cachedSource;
+      const source = document.createElement('canvas'); source.width = width; source.height = height;
+      const context = source.getContext('2d');
+      context.imageSmoothingEnabled = true; context.imageSmoothingQuality = 'high';
+      if (!p.artboard.transparent) {
+        context.fillStyle = p.artboard.background;
+        context.fillRect(0, 0, width, height);
+      }
+      const fit = (p.image.fit === 'cover' ? Math.max : Math.min)(width / image.naturalWidth, height / image.naturalHeight) * p.image.scale;
+      const drawnWidth = image.naturalWidth * fit, drawnHeight = image.naturalHeight * fit;
+      context.drawImage(image, (width - drawnWidth) / 2 + (p.image.x || 0) * width,
+        (height - drawnHeight) / 2 + (p.image.y || 0) * height, drawnWidth, drawnHeight);
+      cachedSource = source;
+      return source;
+    }
+    function drawForeground(width, height) {
+      const layer = p.foreground;
+      if (!layer?.source || !layer.visible || !foregroundImage) return;
+      const rect = foregroundRect(width, height);
+      output.save(); output.globalAlpha = 1;
+      output.imageSmoothingEnabled = true; output.imageSmoothingQuality = 'high';
+      output.drawImage(foregroundImage, rect.x, rect.y, rect.width, rect.height);
+      output.restore();
+    }
+    function draw() {
+      if (!image || !canvas.width || !canvas.height) return;
+      if (renderDensity && Math.abs(pixelRatio() - renderDensity) > 1e-6) { resize(); return; }
+      const width = artwork.width, height = artwork.height;
+      const grid = p.grid;
+      const x = motion.amount > .0005 && p.interaction.strength ? hoverAxis(grid.x, 'x', motion.x) : grid.x;
+      const y = motion.amount > .0005 && p.interaction.strength ? hoverAxis(grid.y, 'y', motion.y) : grid.y;
+      if (gpuRenderer) {
+        gpuRenderer.draw(x, y);
+        canvas.dataset.ready = 'true';
+        return;
+      }
+      const strokeWidth = grid.width * outputDensity * width / imageRect(canvas.width, canvas.height).width;
+      target.setTransform(1, 0, 0, 1, 0, 0);
+      target.clearRect(0, 0, width, height);
+      const source = sourceLayer(width, height);
+      const cols = grid.cols, rows = grid.rows, sliceWidth = width / cols, sliceHeight = height / rows;
+      const xs = x.map(value => Math.round(value * width)), ys = y.map(value => Math.round(value * height));
+      const uniform = x.every((value, i) => Math.abs(value - i / cols) < 1e-10) &&
+        y.every((value, i) => Math.abs(value - i / rows) < 1e-10);
+      const neutral = Object.values(p.adjustments).every(bucket =>
+        Object.values(bucket).every(edit => !edit.dx && !edit.dy && edit.sx === 1 && edit.sy === 1));
+      target.imageSmoothingEnabled = true; target.imageSmoothingQuality = 'high';
+      if (uniform && neutral) target.drawImage(source, 0, 0);
+      else for (let row = 0; row < rows; row++) for (let col = 0; col < cols; col++) {
+        const left = xs[col], top = ys[row], right = xs[col + 1], bottom = ys[row + 1];
+        if (right <= left || bottom <= top) continue;
+        let dx = 0, dy = 0;
+        for (const edit of [p.adjustments.rows[row], p.adjustments.columns[col], p.adjustments.cells[`${row}:${col}`]]) {
+          if (edit) { dx += edit.dx; dy += edit.dy; }
+        }
+        let ox = Math.round((x[col] + x[col + 1]) / 2 * width - (col + .5) * sliceWidth + dx * width);
+        let oy = Math.round((y[row] + y[row + 1]) / 2 * height - (row + .5) * sliceHeight + dy * height);
+        target.save(); target.beginPath(); target.rect(left, top, right - left, bottom - top); target.clip();
+        if (!p.artboard.transparent) {
+          target.fillStyle = p.artboard.background;
+          target.fillRect(left, top, right - left, bottom - top);
+        }
+        if (p.distortion.edges === 'repeat') {
+          ox = left - ((left - ox) % width + width) % width;
+          oy = top - ((top - oy) % height + height) % height;
+          for (let tileX = ox; tileX < right - .001; tileX += width)
+            for (let tileY = oy; tileY < bottom - .001; tileY += height)
+              target.drawImage(source, tileX, tileY, width, height);
+          if (grid.visible && grid.width > 0) {
+            target.beginPath();
+            for (let seam = ox + width; seam < right - .001; seam += width)
+              if (seam > left + .001) { target.moveTo(seam, top); target.lineTo(seam, bottom); }
+            for (let seam = oy + height; seam < bottom - .001; seam += height)
+              if (seam > top + .001) { target.moveTo(left, seam); target.lineTo(right, seam); }
+            target.strokeStyle = grid.color; target.globalAlpha = grid.opacity;
+            target.lineWidth = strokeWidth; target.stroke();
+          }
+        } else {
+          target.drawImage(source, ox, oy, width, height);
+          if (grid.visible && grid.width > 0) {
+            const x0 = Math.max(left, ox), x1 = Math.min(right, ox + width);
+            const y0 = Math.max(top, oy), y1 = Math.min(bottom, oy + height);
+            if (x1 > x0 && y1 > y0) {
+              target.beginPath();
+              for (const edge of [ox, ox + width])
+                if (edge > left + .001 && edge < right - .001 && edge > 0 && edge < width) {
+                  target.moveTo(edge, y0); target.lineTo(edge, y1);
+                }
+              for (const edge of [oy, oy + height])
+                if (edge > top + .001 && edge < bottom - .001 && edge > 0 && edge < height) {
+                  target.moveTo(x0, edge); target.lineTo(x1, edge);
+                }
+              target.strokeStyle = grid.color; target.globalAlpha = grid.opacity;
+              target.lineWidth = strokeWidth; target.stroke();
+            }
+          }
+        }
+        target.restore();
+      }
+      if (grid.visible && grid.width > 0) {
+        target.save(); target.strokeStyle = grid.color; target.globalAlpha = grid.opacity;
+        target.lineWidth = strokeWidth; target.lineCap = target.lineJoin = 'round';
+        for (let i = 1; i < cols; i++) {
+          const line = x[i] * width; target.beginPath(); target.moveTo(line, 0); target.lineTo(line, height); target.stroke();
+        }
+        for (let i = 1; i < rows; i++) {
+          const line = y[i] * height; target.beginPath(); target.moveTo(0, line); target.lineTo(width, line); target.stroke();
+        }
+        target.restore();
+      }
+      if (p.panels.count && p.panels.visible) {
+        target.save(); target.fillStyle = p.panels.fill; target.strokeStyle = grid.color;
+        target.lineWidth = strokeWidth;
+        for (const rect of panelRects()) {
+          const rx = rect.x * width / W, ry = rect.y * height / H;
+          const rw = rect.width * width / W, rh = rect.height * height / H;
+          target.fillRect(rx, ry, rw, rh);
+          if (grid.visible && grid.width > 0) {
+            target.globalAlpha = grid.opacity; target.strokeRect(rx, ry, rw, rh); target.globalAlpha = 1;
+          }
+        }
+        target.restore();
+      }
+      output.setTransform(1, 0, 0, 1, 0, 0);
+      output.clearRect(0, 0, canvas.width, canvas.height);
+      if (!p.canvas.transparent) {
+        output.fillStyle = p.canvas.background;
+        output.fillRect(0, 0, canvas.width, canvas.height);
+      }
+      const region = imageRect(canvas.width, canvas.height);
+      output.imageSmoothingEnabled = true; output.imageSmoothingQuality = 'high';
+      output.drawImage(artwork, region.x, region.y, region.width, region.height);
+      drawForeground(canvas.width, canvas.height);
+      canvas.dataset.ready = 'true';
+    }
+    function resize() {
+      if (!image) return;
+      renderDensity = pixelRatio();
+      const box = frame.getBoundingClientRect();
+      const displayWidth = Math.max(1, box.width), displayHeight = Math.max(1, box.height);
+      positionForeground(displayWidth, displayHeight);
+      if (gpuRenderer) {
+        canvas.width = canvas.height = 1;
+        gpuRenderer.resize(displayWidth, displayHeight);
+        draw();
+        return;
+      }
+      const ratio = pixelRatio();
+      const width = Math.max(1, Math.round(displayWidth * ratio)), height = Math.max(1, Math.round(displayHeight * ratio));
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width; canvas.height = height; cachedSource = null;
+      }
+      outputDensity = canvas.width / displayWidth;
+      const region = imageRect(width, height);
+      const quality = Math.min(1, Math.sqrt(40000000 / (region.width * region.height)));
+      const artWidth = Math.max(1, Math.round(region.width * quality));
+      const artHeight = Math.max(1, Math.round(region.height * quality));
+      if (artwork.width !== artWidth || artwork.height !== artHeight) {
+        artwork.width = artWidth; artwork.height = artHeight; cachedSource = null;
+      }
+      draw();
+    }
+    function animate(now) {
+      motion.frame = 0;
+      const dt = Math.min(.05, Math.max(0, (now - (motion.time || now)) / 1000));
+      motion.time = now;
+      const omega = 1.5 + p.interaction.response * 30.5;
+      for (const [valueKey, velocityKey, targetKey] of [['x', 'vx', 'targetX'], ['y', 'vy', 'targetY'], ['amount', 'va', 'targetAmount']]) {
+        const desired = motion[targetKey], displacement = motion[valueKey] - desired;
+        const velocity = motion[velocityKey], decay = Math.exp(-omega * dt);
+        motion[valueKey] = desired + (displacement + (velocity + omega * displacement) * dt) * decay;
+        motion[velocityKey] = (velocity - omega * (velocity + omega * displacement) * dt) * decay;
+      }
+      draw();
+      const moving = [['x', 'vx', 'targetX'], ['y', 'vy', 'targetY'], ['amount', 'va', 'targetAmount']].some(([value, velocity, desired]) =>
+        Math.abs(motion[value] - motion[desired]) > .0002 || Math.abs(motion[velocity]) > .002);
+      if (moving) motion.frame = requestAnimationFrame(animate);
+      else {
+        motion.x = motion.targetX; motion.y = motion.targetY; motion.amount = motion.targetAmount;
+        motion.vx = motion.vy = motion.va = 0; motion.time = 0; draw();
+      }
+    }
+    function retarget(event, active) {
+      if (event) {
+        const rect = frame.getBoundingClientRect();
+        const region = imageRect(rect.width, rect.height);
+        const x = (event.clientX - rect.left - region.x) / region.width;
+        const y = (event.clientY - rect.top - region.y) / region.height;
+        active = active && x >= 0 && x <= 1 && y >= 0 && y <= 1;
+        motion.targetX = clamp(x, 0, 1);
+        motion.targetY = clamp(y, 0, 1);
+      }
+      motion.targetAmount = active ? 1 : 0;
+      if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        if (motion.frame) cancelAnimationFrame(motion.frame);
+        Object.assign(motion, { x: motion.targetX, y: motion.targetY, amount: motion.targetAmount,
+          vx: 0, vy: 0, va: 0, frame: 0, time: 0 });
+        draw();
+      } else if (!motion.frame) {
+        motion.time = 0; motion.frame = requestAnimationFrame(animate);
+      }
+    }
+    function trackTouch(touch) {
+      touchWasLastInput = true;
+      retarget(touch, true);
+    }
+    function finishTouch(event) {
+      if (event.touches[0]) trackTouch(event.touches[0]);
+    }
+    frame.addEventListener('pointermove', event => { if (event.pointerType !== 'touch') { touchWasLastInput = false; retarget(event, true); } });
+    frame.addEventListener('pointerleave', event => { if (event.pointerType !== 'touch') retarget(null, false); });
+    frame.addEventListener('touchstart', event => { if (event.touches[0]) trackTouch(event.touches[0]); }, { passive: true });
+    frame.addEventListener('touchmove', event => { if (event.touches[0]) trackTouch(event.touches[0]); }, { passive: true });
+    frame.addEventListener('touchend', finishTouch, { passive: true });
+    frame.addEventListener('touchcancel', finishTouch, { passive: true });
+    window.addEventListener('blur', () => { if (!touchWasLastInput) retarget(null, false); });
+    function scheduleResize() {
+      if (!resizeFrame) resizeFrame = requestAnimationFrame(() => { resizeFrame = 0; resize(); });
+    }
+    window.addEventListener('resize', scheduleResize);
+    window.addEventListener('focus', scheduleResize);
+    window.visualViewport?.addEventListener('resize', scheduleResize);
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(scheduleResize);
+      try { observer.observe(frame, { box: 'device-pixel-content-box' }); }
+      catch (_) { observer.observe(frame); }
+    }
+    function watchDensity() {
+      matchMedia(`(resolution: ${devicePixelRatio || 1}dppx)`).addEventListener('change', () => {
+        watchDensity(); scheduleResize();
+      }, { once: true });
+    }
+    watchDensity();
+    // Also catch a density change that arrives without a resize/media event.
+    // A static image needs no continuous animation loop to monitor this.
+    setInterval(() => {
+      if (image && document.visibilityState === 'visible' && Math.abs(pixelRatio() - renderDensity) > 1e-6) scheduleResize();
+    }, 1000);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scheduleResize(); });
+    const load = url => new Promise((resolve, reject) => {
+      const picture = new Image();
+      picture.onload = () => resolve(picture);
+      picture.onerror = () => reject(new Error('The embedded image could not be opened.'));
+      picture.src = url;
+    });
+    Promise.all([load(p.source.dataURL), p.foreground?.source ? load(p.foreground.source.dataURL) : Promise.resolve(null)])
+      .then(([base, top]) => {
+        image = base; foregroundImage = top;
+        gpuRenderer = createGPURenderer();
+        if (gpuRenderer) {
+          renderHost.replaceChildren(gpuRenderer.surface);
+          if (foregroundImage && p.foreground.visible) renderHost.append(foregroundImage);
+          frame.dataset.renderer = 'webgl';
+          canvas.style.visibility = 'hidden'; renderHost.hidden = false;
+        } else {
+          canvas.style.visibility = ''; renderHost.hidden = true;
+          frame.dataset.renderer = 'canvas';
+        }
+        resize();
+      })
+      .catch(error => { document.body.textContent = error.message; });
+  })({"format":"GridDistortionStudio","schemaVersion":1,"name":"Frame 2147226617","source":{"dataURL":"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB3aWR0aD0iMzg0MCIgaGVpZ2h0PSIyMTYwIiB2aWV3Qm94PSIwIDAgMzg0MCAyMTYwIiBmaWxsPSJub25lIj4KPHJlY3Qgd2lkdGg9IjM4NDAiIGhlaWdodD0iMjE2MCIgZmlsbD0iI0Y2RjBFOSIvPgo8dXNlIHhsaW5rOmhyZWY9IiNzdHJva2UwXzkwOV80ODM0NiIgZmlsbD0iI0ZGRjlGMiIvPgo8bWFzayBpZD0ic3Ryb2tlMV85MDlfNDgzNDYiIGZpbGw9IndoaXRlIj4KPHVzZSB4bGluazpocmVmPSIjc3Ryb2tlMF85MDlfNDgzNDYiLz4KPC9tYXNrPgo8cGF0aCBkPSJNMTg3MC4yNyAxNTQuODkxQzE4ODkuNDggMTUyLjcxNiAxOTE0LjE0IDE1Mi42OCAxOTMzLjY1IDE1My4wNTFDMjQxMC4xNCAxNjIuMTEzIDIzNzYuODQgNjc1LjE0MyAyMTE0LjE1IDkyNi42MjlDMjE5MC43OSA4OTcuMzc3IDIyNTcuOTMgODg3LjMwOSAyMzM5LjU3IDg5NC4yMzZDMjU0My42OCA5MTEuNTU3IDI3MzkuMTMgMTA2My4yNyAyNzEzLjg1IDEyODYuMkMyNzA3LjM1IDEzNDMuNDUgMjY4OS41MiAxNDAxLjgyIDI2NTguOSAxNDUxLjMyQzI1MTIuNTggMTY4Ny44MiAyMTYyLjQ5IDE2MTkuODEgMjAxMC4zNSAxNDI3Ljc4QzIwNDQuNSAxNTk5LjQgMjA5MS4wOSAxNzYyLjk5IDIyMDIuMDQgMTkwMi4yNUMyMjMwLjAzIDE5MzcuMzggMjI1NS4yMSAxOTY5LjI1IDIyODIuMTMgMTk5OS44OEMyMTkxLjk4IDE5OTkuODggMjA5OC4xIDIwMDAuNDQgMjAwOC43NCAyMDAwLjQ5QzE4NjYuMzYgMjAwMC41OSAxNzE2Ljk0IDIwMDAuNjUgMTU3NS4zMiAyMDAwLjY1QzE2MTMuMDcgMTk1NC40OCAxNjQzLjA4IDE5MTUuMiAxNjczLjAyIDE4NjguNjVDMTc1Ny42NiAxNzM3LjA4IDE3ODYuMzkgMTU4Mi45OSAxODEyLjUyIDE0MzEuNTFDMTc3MC42IDE0ODUuNzkgMTcxNi45NiAxNTI5Ljg5IDE2NTUuNiAxNTYwLjUxQzE0ODYuNzIgMTY0Ni4wMiAxMjU1Ljc2IDE2MjMuMDggMTE2OS4yMyAxNDMzLjI0Qzk4OC45OTkgMTAzNy44NSAxMzgxLjgyIDgwOS4xMSAxNzI5LjA0IDkzMC40NDFDMTYwNy43MSA4MzAuNjA0IDE1MzkuNTIgNjc1LjczNSAxNTM3LjMyIDUxOS45NTdDMTUzNC4yNCAzMDAuNjcgMTY1OS43MSAxNzkuNTgyIDE4NzAuMjcgMTU0Ljg5MVoiIHN0cm9rZS13aWR0aD0iMiIgc3Ryb2tlPSIjQ0NDOUMyIiBtYXNrPSJ1cmwoI3N0cm9rZTFfOTA5XzQ4MzQ2KSIvPgo8ZGVmcz4KPHBhdGggaWQ9InN0cm9rZTBfOTA5XzQ4MzQ2IiBkPSJNMTg3MC4yNyAxNTQuODkxQzE4ODkuNDggMTUyLjcxNiAxOTE0LjE0IDE1Mi42OCAxOTMzLjY1IDE1My4wNTFDMjQxMC4xNCAxNjIuMTEzIDIzNzYuODQgNjc1LjE0MyAyMTE0LjE1IDkyNi42MjhDMjE5MC43OSA4OTcuMzc3IDIyNTcuOTMgODg3LjMwOSAyMzM5LjU3IDg5NC4yMzZDMjU0My42OCA5MTEuNTU3IDI3MzkuMTMgMTA2My4yNyAyNzEzLjg1IDEyODYuMkMyNzA3LjM1IDEzNDMuNDUgMjY4OS41MiAxNDAxLjgyIDI2NTguOSAxNDUxLjMyQzI1MTIuNTggMTY4Ny44MiAyMTYyLjQ5IDE2MTkuODEgMjAxMC4zNSAxNDI3Ljc4QzIwNDQuNSAxNTk5LjQgMjA5MS4wOSAxNzYyLjk5IDIyMDIuMDQgMTkwMi4yNUMyMjMwLjAzIDE5MzcuMzggMjI1NS4yMSAxOTY5LjI1IDIyODIuMTMgMTk5OS44OEMyMTkxLjk4IDE5OTkuODggMjA5OC4xIDIwMDAuNDQgMjAwOC43NCAyMDAwLjQ5QzE4NjYuMzYgMjAwMC41OSAxNzE2Ljk0IDIwMDAuNjUgMTU3NS4zMiAyMDAwLjY1QzE2MTMuMDcgMTk1NC40OCAxNjQzLjA4IDE5MTUuMiAxNjczLjAyIDE4NjguNjVDMTc1Ny42NiAxNzM3LjA4IDE3ODYuMzkgMTU4Mi45OSAxODEyLjUyIDE0MzEuNTFDMTc3MC42IDE0ODUuNzkgMTcxNi45NiAxNTI5Ljg5IDE2NTUuNiAxNTYwLjUxQzE0ODYuNzIgMTY0Ni4wMiAxMjU1Ljc2IDE2MjMuMDggMTE2OS4yMyAxNDMzLjI0Qzk4OC45OTkgMTAzNy44NSAxMzgxLjgyIDgwOS4xMSAxNzI5LjA0IDkzMC40NEMxNjA3LjcxIDgzMC42MDQgMTUzOS41MiA2NzUuNzM1IDE1MzcuMzIgNTE5Ljk1N0MxNTM0LjI0IDMwMC42NyAxNjU5LjcxIDE3OS41ODIgMTg3MC4yNyAxNTQuODkxWiIvPgo8L2RlZnM+Cjwvc3ZnPg==","name":"Frame 2147226664.svg","width":3840,"height":2160},"artboard":{"width":3840,"height":2160,"background":"#ffffff","transparent":true},"canvas":{"width":3716,"height":2160,"background":"#ffffff","transparent":true,"imageScale":1,"centerX":0.5,"centerY":0.5,"autoSize":false},"image":{"fit":"contain","scale":1,"x":0,"y":0},"foreground":{"source":{"dataURL":"data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNjQwIiBoZWlnaHQ9Ijg2IiB2aWV3Qm94PSIwIDAgNjQwIDg2IiBmaWxsPSJub25lIiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPgo8ZyBjbGlwLXBhdGg9InVybCgjY2xpcDBfMjU1XzQ3MTYpIj4KPHBhdGggZD0iTTI3Ny4xMzYgODMuOTU5QzI3NS45MzEgODMuOTU5IDI3NC45NTMgODIuOTgxNyAyNzQuOTUzIDgxLjc3NjFWMy44ODgzOUMyNzQuOTUzIDIuNjgyNzggMjc1LjkzMSAxLjcwNTQ0IDI3Ny4xMzYgMS43MDU0NEgzMzUuOTAxQzMzNy4xMDcgMS43MDU0NCAzMzguMDg0IDIuNjgyNzggMzM4LjA4NCAzLjg4ODM5VjEzLjkzQzMzOC4wODQgMTUuMTM1NiAzMzcuMTA3IDE2LjExMjkgMzM1LjkwMSAxNi4xMTI5SDI5MC4xNDdWMzUuODkwNEgzMjYuNjAyQzMyNy44MDggMzUuODkwNCAzMjguNzg1IDM2Ljg2NzggMzI4Ljc4NSAzOC4wNzM0VjQ3Ljg1M0MzMjguNzg1IDQ5LjA1ODYgMzI3LjgwOCA1MC4wMzYgMzI2LjYwMiA1MC4wMzZIMjkwLjE0N1Y2OS41NTE1SDMzNS45MDFDMzM3LjEwNyA2OS41NTE1IDMzOC4wODQgNzAuNTI4OSAzMzguMDg0IDcxLjczNDVWODEuNzc2MUMzMzguMDg0IDgyLjk4MTcgMzM3LjEwNyA4My45NTkgMzM1LjkwMSA4My45NTlIMjc3LjEzNloiIGZpbGw9IiMwRDBEMEQiLz4KPHBhdGggZD0iTTI1MS41OTYgNjEuNTEyN0MyNTIuMzgyIDYwLjYyMTkgMjUzLjcxOSA2MC40MTM4IDI1NC42ODIgNjEuMTEwM0wyNjMuNDA0IDY3LjQxOTlDMjY0LjQxNSA2OC4xNTA5IDI2NC42MTEgNjkuNTgyOCAyNjMuNzg2IDcwLjUxODFDMjU0Ljk4MSA4MC41MDExIDI0Mi45MjIgODUuNjU5IDIzMC4xNTkgODUuNjU5QzIxOC4yNCA4NS42NTkgMjA3LjEwNyA4MS4wNzQ4IDE5OC45ODYgNzMuMjE2MUMxOTAuODY2IDY1LjM1NzUgMTg2LjAyIDU0LjQ4NjQgMTg2LjAyIDQyLjgyOTVDMTg2LjAyIDMxLjE3MjUgMTkwLjg2NiAyMC4zMDE0IDE5OC45ODYgMTIuNDQyOEMyMDcuMTA3IDQuNTg0MiAyMTguMjQgMCAyMzAuMTU5IDBDMjQyLjkzNCAwIDI1NS4wMDUgNS4xNjc5OCAyNjMuODEyIDE1LjE3MDJDMjY0LjYyNyAxNi4wOTUxIDI2NC40NDUgMTcuNTA4IDI2My40NTkgMTguMjQ3NEwyNTQuNDg5IDI0Ljk3NDZDMjUzLjUwMyAyNS43MTQxIDI1Mi4xMDYgMjUuNDg0OCAyNTEuMzIzIDI0LjUzMjlDMjQ2LjA3NSAxOC4xNTMxIDIzOC40NDcgMTQuNDA3NSAyMzAuMTU5IDE0LjQwNzVDMjI1LjU3NSAxNC40MDc1IDIyMS4xMjEgMTUuNTg2MyAyMTYuNTM3IDE4LjA3NDhDMjExLjk1MyAyMC41NjM0IDIwOC40MTcgMjQuMDk5OCAyMDUuOTI4IDI4LjY4NEMyMDMuMzA5IDMzLjI2ODIgMjAxLjk5OSAzNy45ODMzIDIwMS45OTkgNDIuODI5NUMyMDEuOTk5IDUyLjM5MDggMjA3LjUgNjIuNDc2IDIxNi41MzcgNjcuNDUzMkMyMjEuMTIxIDY5Ljk0MTcgMjI1LjU3NSA3MS4yNTE1IDIzMC4xNTkgNzEuMjUxNUMyMzguNDU1IDcxLjI1MTUgMjQ2LjMxIDY3LjQ5ODYgMjUxLjU5NiA2MS41MTI3WiIgZmlsbD0iIzBEMEQwRCIvPgo8cGF0aCBkPSJNMTc0LjMyMiA4MS43NzYxQzE3NC4zMjIgODIuOTgxNyAxNzMuMzQ1IDgzLjk1OSAxNzIuMTM5IDgzLjk1OUgxNjEuMzEyQzE2MC4xMDYgODMuOTU5IDE1OS4xMjkgODIuOTgxNyAxNTkuMTI5IDgxLjc3NjFWMy44ODgzOUMxNTkuMTI5IDIuNjgyNzggMTYwLjEwNiAxLjcwNTQ0IDE2MS4zMTIgMS43MDU0NEgxNzIuMTM5QzE3My4zNDUgMS43MDU0NCAxNzQuMzIyIDIuNjgyNzggMTc0LjMyMiAzLjg4ODM5VjgxLjc3NjFaIiBmaWxsPSIjMEQwRDBEIi8+CjxwYXRoIGQ9Ik0xNDcuNjA1IDgxLjc3NjFDMTQ3LjYwNSA4Mi45ODE3IDE0Ni42MjggODMuOTU5IDE0NS40MjIgODMuOTU5SDg3LjA1MDJDODUuODQ0NSA4My45NTkgODQuODY3MiA4Mi45ODE3IDg0Ljg2NzIgODEuNzc2MVYzLjg4ODM5Qzg0Ljg2NzIgMi42ODI3OCA4NS44NDQ1IDEuNzA1NDQgODcuMDUwMiAxLjcwNTQ0SDk3Ljg3NzZDOTkuMDgzMiAxLjcwNTQ0IDEwMC4wNiAyLjY4Mjc4IDEwMC4wNiAzLjg4ODM5VjY5LjU1MTVIMTQ1LjQyMkMxNDYuNjI4IDY5LjU1MTUgMTQ3LjYwNSA3MC41Mjg5IDE0Ny42MDUgNzEuNzM0NVY4MS43NzYxWiIgZmlsbD0iIzBEMEQwRCIvPgo8cGF0aCBkPSJNMzcuNTQzMSAwQzU5LjI4NTIgMC4wMDAxMTcwNSA3NC4wODUyIDE2LjM3MjUgNzQuMDg1MiAzNS4yMzMxVjgxLjc3MzNDNzQuMDg1MiA4Mi45Nzg5IDczLjEwNzggODMuOTU2MiA3MS45MDIyIDgzLjk1NjJINjEuMDc0OUM1OS44NjkzIDgzLjk1NjIgNTguODkxOSA4Mi45Nzg5IDU4Ljg5MTkgODEuNzczM1YzOC41MDc2QzU4Ljg5MTkgMjcuODk4NSA1Mi44NjczIDE0LjQwNzggMzcuNTQzMSAxNC40MDc3QzI5LjU1MzUgMTQuNDA3NyAxNi4xOTMzIDE5Ljc3NzggMTYuMTkzMyAzOC41MDc2VjUyLjY1MzFINDkuMTI3M0M1MC4zMzI5IDUyLjY1MzEgNTEuMzEwMiA1My42MzA0IDUxLjMxMDIgNTQuODM2VjY0Ljc0NjdDNTEuMzEwMiA2NS45NTIzIDUwLjMzMjkgNjYuOTI5NiA0OS4xMjczIDY2LjkyOTZIMTYuMTkzM1Y4MS43NzMzQzE2LjE5MzMgODIuOTc4OSAxNS4yMTU5IDgzLjk1NjIgMTQuMDEwMyA4My45NTYySDMuMTgyOTVDMS45NzczNCA4My45NTYyIDEgODIuOTc4OSAxIDgxLjc3MzNWMzUuMjMzMUMxIDE2LjM3MjQgMTUuODAwOSAwIDM3LjU0MzEgMFoiIGZpbGw9IiMwRDBEMEQiLz4KPHBhdGggZD0iTTYwOS45ODEgODUuNDU1NEM1ODkuMDc0IDg1LjQ1NTQgNTc4LjM3OSA3NC4wNTk4IDU3Ni44NTkgNTguODU1M0M1NzYuNzczIDU3Ljk5NzIgNTc3LjQ2MSA1Ny4yNzA4IDU3OC4zMjMgNTcuMjcwOEg1ODMuMDI2QzU4My44MjEgNTcuMjcwOCA1ODQuNDc0IDU3Ljg5MjggNTg0LjU1NSA1OC42ODMzQzU4NS45MDIgNzEuNzE4NiA1OTUuMjEgNzkuMDEzMiA2MTAuMDk2IDc5LjAxMzJDNjIyLjE3NSA3OS4wMTMyIDYzMS4xNDggNzIuOTE2MSA2MzEuMTQ4IDYxLjc1NzNDNjMxLjE0OCA1MC4xMzg0IDYyMy40NCA0Ny4zNzc0IDYwNS44MzkgNDMuODExMkM1OTAuNjU0IDQwLjgyMDIgNTc5Ljk1NSAzNi4yMTg2IDU3OS45NTUgMjEuODM4N0M1NzkuOTU1IDguNzI0MjggNTkwLjk5OSAwLjA5NjM0NCA2MDcuNDUgMC4wOTYzNDRDNjI1LjAxOSAwLjA5NjM0NCA2MzQuMjA0IDkuMjI0MjYgNjM2LjIyNyAyMi40ODQ1QzYzNi4zNjEgMjMuMzY1MSA2MzUuNjY0IDI0LjEzOTUgNjM0Ljc3MyAyNC4xMzk1SDYzMC4yOTVDNjI5LjUzNSAyNC4xMzk1IDYyOC44OTkgMjMuNTY3OCA2MjguNzcyIDIyLjgxODZDNjI2LjkzNyAxMi4wNjc1IDYxOC44NDYgNi41Mzg1NCA2MDcuNTY1IDYuNTM4NTRDNTk1LjAyNiA2LjUzODU0IDU4Ny40MzMgMTIuNTIwNiA1ODcuNDMzIDIxLjYwODdDNTg3LjQzMyAzMS4zODcgNTk1LjAyNiAzNC4zNzggNjA5Ljc1MSAzNy4xMzlDNjI1Ljc0MSA0MC4yNDUgNjM4Ljk3MSA0NC4xNTYzIDYzOC45NzEgNjEuNDEyMkM2MzguOTcxIDc2LjAyMjIgNjI3LjIzNyA4NS40NTU0IDYwOS45ODEgODUuNDU1NFoiIGZpbGw9IiMwRDBEMEQiLz4KPHBhdGggZD0iTTUwOC45NzcgODMuOTU5OUM1MDguMTQ4IDgzLjk1OTkgNTA3LjQ3NyA4My4yODgzIDUwNy40NzcgODIuNDU5OVYzLjIwNjg4QzUwNy40NzcgMi4zNzg0NiA1MDguMTQ4IDEuNzA2ODggNTA4Ljk3NyAxLjcwNjg4SDU0MS42NDNDNTQ5LjAwNiAxLjcwNjg4IDU1NC45ODggMy43Nzc1OSA1NTkuMTI5IDcuNjg4OTJDNTYyLjkyNSAxMS4xNDAxIDU2NS4xMTEgMTYuMjAxOCA1NjUuMTExIDIyLjQxMzlDNTY1LjExMSAzMS42NzIzIDU2MC45MDkgMzcuMjk2NSA1NTIuNzMxIDQwLjE4OTNDNTUyLjYzNyA0MC4yMjI3IDU1Mi41NzIgNDAuMzEyMSA1NTIuNTcyIDQwLjQxMjFDNTUyLjU3MiA0MC41MTc0IDU1Mi42NDMgNDAuNjA5OSA1NTIuNzQ0IDQwLjYzODlDNTYyLjA4NSA0My4zMTc1IDU2OC41NjIgNDkuOTc0OSA1NjguNTYyIDYwLjgzN0M1NjguNTYyIDY3LjUwOTMgNTY2LjQ5MiA3Mi45MTYxIDU2Mi41OCA3Ni45NDI1QzU1OC4zMjQgODEuMzE0IDU1MS42NTIgODMuOTU5OSA1NDMuMTM5IDgzLjk1OTlINTA4Ljk3N1pNNTE1LjE4NCA3NS40NDI1QzUxNS4xODQgNzYuMjcwOSA1MTUuODU2IDc2Ljk0MjUgNTE2LjY4NCA3Ni45NDI1SDU0Mi42NzlDNTQ5LjAwNiA3Ni45NDI1IDU1My42MDcgNzUuMTAxOSA1NTYuNTk4IDcyLjIyNTlDNTU5LjI0NCA2OS41OCA1NjAuNzQgNjUuNzgzNyA1NjAuNzQgNjAuOTUyMUM1NjAuNzQgNTAuNDgzNSA1NTMuNDkyIDQ0LjUwMTUgNTQyLjY3OSA0NC41MDE1SDUxNi42ODRDNTE1Ljg1NiA0NC41MDE1IDUxNS4xODQgNDUuMTczIDUxNS4xODQgNDYuMDAxNVY3NS40NDI1Wk01MTUuMTg0IDM2LjMyOTJDNTE1LjE4NCAzNy4xNTc2IDUxNS44NTYgMzcuODI5MiA1MTYuNjg0IDM3LjgyOTJINTQxLjUyOEM1NTEuNTM3IDM3LjgyOTIgNTU3LjI4OSAzMS45NjIyIDU1Ny4yODkgMjIuOTg5MUM1NTcuMjg5IDEzLjY3MSA1NTEuMzA2IDguNDk0MTkgNTQxLjc1OCA4LjQ5NDE5SDUxNi42ODRDNTE1Ljg1NiA4LjQ5NDE5IDUxNS4xODQgOS4xNjU3NyA1MTUuMTg0IDkuOTk0MTlWMzYuMzI5MloiIGZpbGw9IiMwRDBEMEQiLz4KPHBhdGggZD0iTTQzMC4yOTUgODMuOTU5OUM0MjkuMjQ2IDgzLjk1OTkgNDI4LjUyMSA4Mi45MTExIDQyOC44OTIgODEuOTNMNDU4LjgxOSAyLjY3Njk3QzQ1OS4wNCAyLjA5MzIgNDU5LjU5OSAxLjcwNjg4IDQ2MC4yMjMgMS43MDY4OEg0NjYuODk0QzQ2Ny41MTcgMS43MDY4OCA0NjguMDc1IDIuMDkxNTYgNDY4LjI5NiAyLjY3MzU0TDQ5OC40NDYgODEuOTI2NkM0OTguODE5IDgyLjkwODMgNDk4LjA5NCA4My45NTk5IDQ5Ny4wNDQgODMuOTU5OUg0OTEuOTgyQzQ5MS4zNTQgODMuOTU5OSA0OTAuNzkyIDgzLjU2ODQgNDkwLjU3NSA4Mi45NzlMNDgxLjc1IDU5LjA1NjlDNDgxLjUzMyA1OC40Njc2IDQ4MC45NzEgNTguMDc2MSA0ODAuMzQzIDU4LjA3NjFINDQ2LjY1MkM0NDYuMDI2IDU4LjA3NjEgNDQ1LjQ2NiA1OC40NjQ5IDQ0NS4yNDcgNTkuMDUxNUw0MzYuMzEyIDgyLjk4NDVDNDM2LjA5MyA4My41NzExIDQzNS41MzMgODMuOTU5OSA0MzQuOTA3IDgzLjk1OTlINDMwLjI5NVpNNDQ4LjY3MSA0OS43MjI4QzQ0OC4zMDMgNTAuNzAzNCA0NDkuMDI4IDUxLjc0ODkgNDUwLjA3NSA1MS43NDg5SDQ3Ni45MzlDNDc3Ljk4MiA1MS43NDg5IDQ3OC43MDYgNTAuNzExMSA0NzguMzQ3IDQ5LjczMjFMNDY3LjgxNCAyMS4wMzM1QzQ2Ni4yMDkgMTYuNzU0MiA0NjQuMDA3IDEwLjA4NzIgNDYzLjcwNyA5LjE3NDI2QzQ2My42ODUgOS4xMDk1OSA0NjMuNjI2IDkuMDY5MzkgNDYzLjU1OCA5LjA2OTM5QzQ2My40ODkgOS4wNjkzOSA0NjMuNDI5IDkuMTEwMjQgNDYzLjQwOSA5LjE3NjA2QzQ2My4xMjggMTAuMDczNiA0NjEuMTIzIDE2LjQ0NDUgNDU5LjQxNiAyMS4wMzM1TDQ0OC42NzEgNDkuNzIyOFoiIGZpbGw9IiMwRDBEMEQiLz4KPHBhdGggZD0iTTM3Mi4wOSA4My45NkMzNzEuMjYxIDgzLjk2IDM3MC41OSA4My4yODg0IDM3MC41OSA4Mi40NlYzLjIwNjk3QzM3MC41OSAyLjM3ODU1IDM3MS4yNjEgMS43MDY5NyAzNzIuMDkgMS43MDY5N0gzNzYuNzk3QzM3Ny42MjYgMS43MDY5NyAzNzguMjk3IDIuMzc4NTQgMzc4LjI5NyAzLjIwNjk3Vjc1LjMyNzZDMzc4LjI5NyA3Ni4xNTYgMzc4Ljk2OSA3Ni44Mjc2IDM3OS43OTcgNzYuODI3Nkg0MjAuNjI3QzQyMS40NTYgNzYuODI3NiA0MjIuMTI3IDc3LjQ5OTEgNDIyLjEyNyA3OC4zMjc2VjgyLjQ2QzQyMi4xMjcgODMuMjg4NCA0MjEuNDU2IDgzLjk2IDQyMC42MjcgODMuOTZIMzcyLjA5WiIgZmlsbD0iIzBEMEQwRCIvPgo8L2c+CjxkZWZzPgo8Y2xpcFBhdGggaWQ9ImNsaXAwXzI1NV80NzE2Ij4KPHJlY3Qgd2lkdGg9IjY0MCIgaGVpZ2h0PSI4NiIgZmlsbD0id2hpdGUiLz4KPC9jbGlwUGF0aD4KPC9kZWZzPgo8L3N2Zz4K","name":"Group 1.svg","width":640,"height":86},"visible":true,"scale":0.3333333333333333,"centerX":0.5,"centerY":0.5,"maxViewportWidth":0.875},"grid":{"cols":6,"rows":6,"x":[0,0.04068054378939586,0.1820571403769447,0.44680634371655575,0.5573999249782364,0.9876684162949348,1],"y":[0,0.1990023886796956,0.38887858317023233,0.4428718443159578,0.6471818706073708,0.8394091766032442,1],"irregularity":0.7,"spacingX":1,"spacingY":1,"patternX":"random","patternY":"random","spacingFrequency":2,"spacingPhase":0,"minCell":0,"curve":0,"curveX":1,"curveY":1,"mapping":"crop","visible":true,"color":"#CCC9C2","width":0.5,"opacity":1},"panels":{"count":0,"width":648,"height":648,"gap":69,"centerX":0.5,"centerY":0.5,"visible":true,"fill":"#f6f0e9","autoFill":true},"interaction":{"enabled":true,"strength":1.2,"radius":0.5,"response":0.14},"distortion":{"x":0,"y":0,"stretch":0,"pattern":"alternating","frequency":2,"phase":0,"jitter":0,"cross":0,"edgeFalloff":0,"edges":"repeat"},"seed":2846,"adjustments":{"rows":{},"columns":{},"cells":{}},"export":{"scale":2,"includeData":true}});</script></body></html>
